@@ -1,0 +1,169 @@
+version: '3.8'
+
+services:
+  # API Service
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    container_name: torna-api
+    environment:
+      - APP_NAME=Torna Gateway
+      - APP_ENV=development
+      - DEBUG=true
+      - SECRET_KEY=${SECRET_KEY:-dev-secret-key-change-in-production}
+      - MOCK_DB=true
+      - DATABASE_URL=sqlite+aiosqlite:///./data/torna.db
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-jwt-secret-key-change-in-production}
+      - JWT_ALGORITHM=HS256
+      - ACCESS_TOKEN_EXPIRE_MINUTES=30
+      - REFRESH_TOKEN_EXPIRE_DAYS=7
+      - API_PREFIX=/api/v1
+      - RATE_LIMIT_PER_MINUTE=60
+      - RATE_LIMIT_PER_DAY=10000
+      - REDIS_URL=redis://redis:6379/0
+      - INFERENCE_ENGINE=mock
+      - VECTOR_DB=mock
+      - VECTOR_DIMENSION=1536
+      - UPLOAD_DIR=./uploads
+      - MAX_UPLOAD_SIZE=10485760
+      - PROMETHEUS_ENABLED=true
+      - METRICS_ENABLED=true
+      - ALLOWED_ORIGINS=http://localhost:3000,http://localhost:8080,http://frontend:3000
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./uploads:/app/uploads
+    depends_on:
+      - redis
+    networks:
+      - torna-network
+    restart: unless-stopped
+
+  # Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../docker/Dockerfile.frontend
+    container_name: torna-frontend
+    environment:
+      - API_BASE_URL=http://api:8000
+      - NODE_ENV=development
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    networks:
+      - torna-network
+    restart: unless-stopped
+
+  # Redis (for production queue)
+  redis:
+    image: redis:7-alpine
+    container_name: torna-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - torna-network
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+
+  # PostgreSQL (for production)
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: torna-postgres
+    environment:
+      - POSTGRES_USER=torna
+      - POSTGRES_PASSWORD=torna_password_change_me
+      - POSTGRES_DB=torna
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - torna-network
+    restart: unless-stopped
+    profiles:
+      - production
+
+  # Prometheus (for monitoring)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: torna-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - torna-network
+    restart: unless-stopped
+    profiles:
+      - monitoring
+
+  # Grafana (for dashboards)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: torna-grafana
+    ports:
+      - "3001:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin_change_me
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./docker/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./docker/grafana/datasources:/etc/grafana/provisioning/datasources
+    networks:
+      - torna-network
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    profiles:
+      - monitoring
+
+  # vLLM Inference Server (optional, for production)
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: torna-vllm
+    ports:
+      - "8001:8000"
+    volumes:
+      - ./models:/models
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN:-}
+    command: >
+      --model mistralai/Mistral-7B-Instruct-v0.2
+      --download-dir /models
+      --host 0.0.0.0
+      --port 8000
+    networks:
+      - torna-network
+    restart: unless-stopped
+    profiles:
+      - inference
+    # Uncomment for GPU support:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+networks:
+  torna-network:
+    driver: bridge
+
+volumes:
+  redis_data:
+  postgres_data:
+  prometheus_data:
+  grafana_data:
